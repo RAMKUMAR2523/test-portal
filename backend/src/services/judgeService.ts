@@ -20,16 +20,10 @@ function getJudgeUrl(): string {
   if (configured) {
     return configured.replace(/\/+$/, '');
   }
-  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
-  if (isProd) {
-    throw new Error(
-      'JUDGE_URL environment variable is required in production (e.g. https://judge0-ce.p.rapidapi.com or your hosted Judge0 URL).'
-    );
-  }
-  return 'http://localhost:2358';
+  return 'https://ce.judge0.com';
 }
 
-const JUDGE_URL = (process.env.JUDGE_URL || process.env.JUDGE0_URL || 'http://localhost:2358').replace(/\/+$/, '');
+const JUDGE_URL = getJudgeUrl();
 
 const JUDGE_API_KEY = process.env.JUDGE_API_KEY || process.env.JUDGE0_API_KEY || '';
 const JUDGE_HOST = process.env.JUDGE_HOST || process.env.JUDGE0_HOST || 'judge0-ce.p.rapidapi.com';
@@ -142,15 +136,38 @@ export async function submitCode(
       }
     );
 
-    const result: SubmissionResult = response.data;
+    let result: SubmissionResult = response.data;
+    let statusId = result.status?.id;
+
+    // Poll if Judge0 returned In Queue (1) or Processing (2)
+    if ((statusId === 1 || statusId === 2) && result.token) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        const pollResp = await axios.get(
+          `${JUDGE_URL}/submissions/${result.token}?base64_encoded=true`,
+          { headers: getHeaders(), timeout: 10000 }
+        );
+        result = pollResp.data;
+        statusId = result.status?.id;
+        if (statusId !== 1 && statusId !== 2) break;
+      }
+    }
+
     const compileOutput = decodeBase64(result.compile_output);
     const stderr = decodeBase64(result.stderr);
     const stdout = decodeBase64(result.stdout);
 
-    const statusId = result.status?.id;
     const statusDescription = result.status?.description || 'Unknown';
     const compilationError = statusId === 6;
-    const passed = statusId === 3;
+
+    // Normalize whitespace/newlines when comparing stdout to expectedOutput
+    const normalizeOut = (s: string) =>
+      s.replace(/\r\n/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').trim();
+
+    let passed = statusId === 3;
+    if (!passed && statusId === 4 && expectedOutput !== undefined) {
+      passed = normalizeOut(stdout) === normalizeOut(expectedOutput);
+    }
 
     return {
       passed,
@@ -181,14 +198,34 @@ export async function checkStatus(token: string): Promise<JudgeExecutionResult> 
       }
     );
 
-    const result: SubmissionResult = response.data;
+    let result: SubmissionResult = response.data;
+    let statusId = result.status?.id;
+
+    // Poll if Judge0 returned In Queue (1) or Processing (2)
+    if ((statusId === 1 || statusId === 2) && result.token) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        const pollResp = await axios.get(
+          `${JUDGE_URL}/submissions/${result.token}?base64_encoded=true`,
+          { headers: getHeaders(), timeout: 10000 }
+        );
+        result = pollResp.data;
+        statusId = result.status?.id;
+        if (statusId !== 1 && statusId !== 2) break;
+      }
+    }
+
     const compileOutput = decodeBase64(result.compile_output);
     const stderr = decodeBase64(result.stderr);
     const stdout = decodeBase64(result.stdout);
 
-    const statusId = result.status?.id;
     const statusDescription = result.status?.description || 'Unknown';
     const compilationError = statusId === 6;
+
+    // Normalize whitespace/newlines when comparing stdout to expectedOutput
+    const normalizeOut = (s: string) =>
+      s.replace(/\r\n/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').trim();
+
     const passed = statusId === 3;
 
     return {
@@ -225,19 +262,13 @@ export async function evaluateSubmission(
   }
 
   // 1. Run the first test case first to verify compilation quickly
-  let firstResult: JudgeExecutionResult;
-  try {
-    firstResult = await submitCode(language, sourceCode, testCases[0].input_data, testCases[0].expected_output);
-  } catch (err: any) {
-    return {
-      compilationError: true,
-      compileOutput: 'External judge communication failed. Please try again.',
-      totalTests: testCases.length,
-      passedTests: 0,
-      status: 'COMPILE_ERROR',
-      safeMessage: 'Compiled with error',
-    };
-  }
+  // Let network/config errors propagate so they are not masked as COMPILE_ERROR
+  const firstResult = await submitCode(
+    language,
+    sourceCode,
+    testCases[0].input_data,
+    testCases[0].expected_output
+  );
 
   // If compilation failed on first test case, return immediately without wasting judge bandwidth
   if (firstResult.compilationError) {
