@@ -2,11 +2,12 @@ import { Pool, PoolConfig } from 'pg';
 import dotenv from 'dotenv';
 import path from 'path';
 
-// Check current directory first, then fallback to backend/.env
+// Check current directory first, then fallback to backend/.env and root .env
 dotenv.config();
 dotenv.config({ path: path.resolve(process.cwd(), 'backend/.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../../backend/.env') });
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 declare global {
   var _pgPool: Pool | undefined;
