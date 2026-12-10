@@ -37,10 +37,11 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       { expiresIn: '12h' } as any
     );
 
+    const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
     res.cookie('adminToken', token, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax',
       maxAge: 12 * 60 * 60 * 1000,
     });
 
@@ -53,7 +54,8 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
 
 // POST /api/admin/logout
 router.post('/logout', (req: Request, res: Response) => {
-  res.clearCookie('adminToken', { httpOnly: true, sameSite: 'strict' });
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  res.clearCookie('adminToken', { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax' });
   return res.json({ message: 'Logged out' });
 });
 
