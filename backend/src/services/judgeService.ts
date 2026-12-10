@@ -6,6 +6,7 @@ dotenv.config();
 dotenv.config({ path: path.resolve(process.cwd(), 'backend/.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../../backend/.env') });
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 // Judge0 language IDs
 export const LANGUAGE_IDS: Record<string, number> = {
@@ -14,11 +15,21 @@ export const LANGUAGE_IDS: Record<string, number> = {
   PYTHON: 71,  // Python (3.8.1)
 };
 
-const JUDGE_URL = (
-  process.env.JUDGE_URL ||
-  process.env.JUDGE0_URL ||
-  'http://localhost:2358'
-).replace(/\/+$/, '');
+function getJudgeUrl(): string {
+  const configured = (process.env.JUDGE_URL || process.env.JUDGE0_URL || '').trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  if (isProd) {
+    throw new Error(
+      'JUDGE_URL environment variable is required in production (e.g. https://judge0-ce.p.rapidapi.com or your hosted Judge0 URL).'
+    );
+  }
+  return 'http://localhost:2358';
+}
+
+const JUDGE_URL = (process.env.JUDGE_URL || process.env.JUDGE0_URL || 'http://localhost:2358').replace(/\/+$/, '');
 
 const JUDGE_API_KEY = process.env.JUDGE_API_KEY || process.env.JUDGE0_API_KEY || '';
 const JUDGE_HOST = process.env.JUDGE_HOST || process.env.JUDGE0_HOST || 'judge0-ce.p.rapidapi.com';
@@ -93,6 +104,9 @@ export async function submitCode(
   stdin: string = '',
   expectedOutput?: string
 ): Promise<JudgeExecutionResult> {
+  // Validate Judge0 URL configuration (throws clear error in production if missing)
+  getJudgeUrl();
+
   const normalizedLang = language.toUpperCase();
   const languageId = LANGUAGE_IDS[normalizedLang];
   if (!languageId) {
