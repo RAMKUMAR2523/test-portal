@@ -14,6 +14,9 @@ const ALLOWED_EVENT_TYPES = new Set([
   'PRINT_ATTEMPT',
   'PRINTSCREEN_ATTEMPT',
   'DEVTOOLS_SHORTCUT',
+  'DEVTOOLS_OPEN',
+  'TAMPER_DETECTED',
+  'MULTIPLE_TABS',
   'CONTEXT_MENU_ATTEMPT',
   'SUSPICIOUS_FOCUS_CHANGE',
   'TIME_EXPIRED',
@@ -24,6 +27,9 @@ const VIOLATION_TYPES = new Set([
   'TAB_SWITCH',
   'FULLSCREEN_EXIT',
   'PRINTSCREEN_ATTEMPT',
+  'DEVTOOLS_OPEN',
+  'TAMPER_DETECTED',
+  'MULTIPLE_TABS',
 ]);
 
 // POST /api/contest/security-event
@@ -41,9 +47,12 @@ router.post('/security-event', requireContestant, async (req: AuthRequest, res: 
       return res.status(400).json({ error: 'Invalid event type' });
     }
 
-    // Verify attempt ownership
+    // Verify attempt ownership and fetch contest max_violations
     const { rows: attemptRows } = await query(
-      'SELECT * FROM attempts WHERE id = $1 AND contestant_id = $2',
+      `SELECT a.*, c.max_violations
+       FROM attempts a
+       JOIN contests c ON a.contest_id = c.id
+       WHERE a.id = $1 AND a.contestant_id = $2`,
       [String(attempt_id), req.contestantId]
     );
     if (attemptRows.length === 0) return res.status(403).json({ error: 'Access denied' });
@@ -108,7 +117,8 @@ router.post('/security-event', requireContestant, async (req: AuthRequest, res: 
       newViolationCount = updated[0]?.violation_count || attempt.violation_count + 1;
 
       // Auto-submit if limit exceeded
-      if (newViolationCount > attempt.max_violations || newViolationCount > 3) {
+      const maxViolations = Number(attempt.max_violations) || 3;
+      if (newViolationCount > maxViolations) {
         try {
           await autoSubmitAttempt(String(attempt_id), 'VIOLATION_LIMIT');
           autoSubmitted = true;

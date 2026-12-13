@@ -3,6 +3,14 @@ import { useNavigate } from 'react-router-dom';
 import Editor from '@monaco-editor/react';
 import { marked } from 'marked';
 import { contestApi, questionApi, answerApi, securityApi } from '../services/api';
+import {
+  secureAddEventListener,
+  getRealHidden,
+  getRealHasFocus,
+  getRealFullscreenElement,
+  detectTampering,
+  isDevToolsOpen,
+} from '../utils/antiCheat';
 
 // ============================================================
 // Types
@@ -106,13 +114,21 @@ export default function ContestPage() {
   const [violationCount, setViolationCount] = useState(0);
   const [contestExpired, setContestExpired] = useState(false);
   const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
+  const [securityBlocked, setSecurityBlocked] = useState<string | null>(null);
 
-  // Refs for debouncing
+  // Refs for debouncing & stable listener closures
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heartbeatTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const tabSwitchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const visibilityTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fullscreenTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const securityWarningTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSubmitted = useRef(false);
+  const attemptIdRef = useRef('');
+  const currentQuestionIdRef = useRef<string | undefined>(undefined);
+  const violationCountRef = useRef(0);
+  const failedSecurityReportsRef = useRef(0);
+  const pendingSecurityEventsRef = useRef<Array<{ eventType: string; questionId?: string; meta?: Record<string, any> }>>([]);
 
   // ============================================================
   // Initialize
@@ -166,10 +182,17 @@ export default function ContestPage() {
       const att = attemptResp.data.attempt;
       setAttempt(att);
       setViolationCount(att.violation_count || 0);
+      violationCountRef.current = att.violation_count || 0;
+      attemptIdRef.current = id;
 
       if (att.status === 'SUBMITTED' || att.status === 'AUTO_SUBMITTED') {
         navigate('/home', { replace: true });
         return;
+      }
+
+      // Enforce fullscreen on contest entry
+      if (!getRealFullscreenElement()) {
+        setFullscreenBlocked(true);
       }
 
       const qs: Question[] = questionsResp.data.questions;
@@ -193,6 +216,19 @@ export default function ContestPage() {
     }
   };
 
+  // Keep refs in sync without tearing down security listeners
+  useEffect(() => {
+    attemptIdRef.current = attemptId;
+  }, [attemptId]);
+
+  useEffect(() => {
+    currentQuestionIdRef.current = questions[currentIndex]?.id;
+  }, [questions, currentIndex]);
+
+  useEffect(() => {
+    violationCountRef.current = violationCount;
+  }, [violationCount]);
+
   // ============================================================
   // Heartbeat
   // ============================================================
@@ -203,12 +239,17 @@ export default function ContestPage() {
     heartbeatTimer.current = setInterval(async () => {
       if (isSubmitted.current) return;
       try {
-        const resp = await contestApi.heartbeat(attemptId);
+        const resp = await contestApi.heartbeat(attemptId, {
+          focus_ok: getRealHasFocus() && !getRealHidden(),
+          fullscreen: Boolean(getRealFullscreenElement()),
+          tamper_reasons: detectTampering(),
+        });
         const data = resp.data;
         setViolationCount(data.violation_count || 0);
+        violationCountRef.current = data.violation_count || 0;
 
         if (data.status === 'AUTO_SUBMITTED' || data.status === 'SUBMITTED' || data.expired) {
-          handleContestEnd('TIME_EXPIRED');
+          handleContestEnd(data.auto_submit_reason || 'TIME_EXPIRED');
         }
       } catch {
         // Network error — don't panic, try again
@@ -226,45 +267,83 @@ export default function ContestPage() {
 
   const reportSecurityEvent = useCallback(
     async (eventType: string, meta?: Record<string, any>) => {
-      if (!attemptId || isSubmitted.current) return;
+      const activeAttemptId = attemptIdRef.current;
+      if (!activeAttemptId || isSubmitted.current) return;
+
+      const qId = currentQuestionIdRef.current;
+      const warningTypes = [
+        'TAB_SWITCH',
+        'FULLSCREEN_EXIT',
+        'PRINTSCREEN_ATTEMPT',
+        'COPY_ATTEMPT',
+        'CUT_ATTEMPT',
+        'PASTE_ATTEMPT',
+        'AI_SHORTCUT_ATTEMPT',
+        'DEVTOOLS_SHORTCUT',
+        'DEVTOOLS_OPEN',
+        'TAMPER_DETECTED',
+        'MULTIPLE_TABS',
+        'PRINT_ATTEMPT',
+        'CONTEXT_MENU_ATTEMPT',
+      ];
+      const violationTypes = [
+        'TAB_SWITCH',
+        'FULLSCREEN_EXIT',
+        'PRINTSCREEN_ATTEMPT',
+        'TAMPER_DETECTED',
+        'DEVTOOLS_OPEN',
+        'MULTIPLE_TABS',
+      ];
+
       try {
-        const currentQ = questions[currentIndex];
-        const resp = await securityApi.reportEvent(
-          attemptId,
-          eventType,
-          currentQ?.id,
-          meta
-        );
+        // Flush any queued events that previously failed due to network blocking
+        if (pendingSecurityEventsRef.current.length > 0) {
+          const queued = [...pendingSecurityEventsRef.current];
+          pendingSecurityEventsRef.current = [];
+          for (const item of queued) {
+            await securityApi.reportEvent(activeAttemptId, item.eventType, item.questionId, item.meta);
+          }
+        }
+
+        const resp = await securityApi.reportEvent(activeAttemptId, eventType, qId, meta);
+        failedSecurityReportsRef.current = 0;
+        setSecurityBlocked(prev => (prev && prev.includes('Security monitoring') ? null : prev));
+
         const data = resp.data;
-        const newCount = data.violation_count ?? violationCount;
+        const newCount = data.violation_count ?? violationCountRef.current;
         setViolationCount(newCount);
+        violationCountRef.current = newCount;
 
         if (data.auto_submitted) {
           handleContestEnd('VIOLATION_LIMIT');
           return;
         }
 
-        // Show warning for violation and security event types
-        const warningTypes = [
-          'TAB_SWITCH',
-          'FULLSCREEN_EXIT',
-          'PRINTSCREEN_ATTEMPT',
-          'COPY_ATTEMPT',
-          'CUT_ATTEMPT',
-          'PASTE_ATTEMPT',
-          'AI_SHORTCUT_ATTEMPT',
-          'DEVTOOLS_SHORTCUT',
-          'PRINT_ATTEMPT',
-          'CONTEXT_MENU_ATTEMPT',
-        ];
         if (warningTypes.includes(eventType) && !data.auto_submitted) {
           showSecurityWarning(newCount, eventType);
         }
       } catch {
-        // Network error on security event — don't crash
+        // Never silently ignore blocked security-event requests
+        failedSecurityReportsRef.current += 1;
+        if (pendingSecurityEventsRef.current.length < 20) {
+          pendingSecurityEventsRef.current.push({ eventType, questionId: qId, meta });
+        }
+        const estimatedCount = violationTypes.includes(eventType)
+          ? violationCountRef.current + 1
+          : violationCountRef.current;
+        if (violationTypes.includes(eventType)) {
+          setViolationCount(estimatedCount);
+          violationCountRef.current = estimatedCount;
+        }
+        if (warningTypes.includes(eventType)) {
+          showSecurityWarning(estimatedCount, eventType);
+        }
+        if (failedSecurityReportsRef.current >= 2) {
+          setSecurityBlocked('Security monitoring connection was blocked. Unblock network requests to continue the test.');
+        }
       }
     },
-    [attemptId, currentIndex, questions, violationCount]
+    []
   );
 
   const wipeClipboard = useCallback(() => {
@@ -285,6 +364,9 @@ export default function ContestPage() {
     if (type === 'PASTE_ATTEMPT') message = 'Pasting code or text is strictly prohibited.';
     if (type === 'AI_SHORTCUT_ATTEMPT') message = 'AI extensions and shortcuts are strictly prohibited.';
     if (type === 'DEVTOOLS_SHORTCUT') message = 'Developer tools shortcut detected.';
+    if (type === 'DEVTOOLS_OPEN') message = 'Developer tools must remain closed during the contest.';
+    if (type === 'TAMPER_DETECTED') message = 'Browser tampering or script injection detected.';
+    if (type === 'MULTIPLE_TABS') message = 'Multiple contest tabs detected. Close other tabs immediately.';
     if (type === 'PRINT_ATTEMPT') message = 'Printing is not allowed.';
     if (type === 'CONTEXT_MENU_ATTEMPT') message = 'Right-click context menu is disabled.';
 
@@ -294,63 +376,157 @@ export default function ContestPage() {
     securityWarningTimer.current = setTimeout(() => setSecurityWarning(null), 5000);
   };
 
-  // Tab visibility
+  // Tab visibility, focus & polling fallback (using native captured listeners)
   useEffect(() => {
+    let outOfFocusSeconds = 0;
+    let lastTamperReport = 0;
+    let lastDevtoolsReport = 0;
+
     const handleVisibilityChange = () => {
-      if (document.hidden && !isSubmitted.current) {
-        if (tabSwitchTimer.current) clearTimeout(tabSwitchTimer.current);
-        tabSwitchTimer.current = setTimeout(() => {
-          reportSecurityEvent('TAB_SWITCH', { trigger: 'visibility_change' });
-        }, 500);
+      if (getRealHidden() && !isSubmitted.current) {
+        if (visibilityTimer.current) clearTimeout(visibilityTimer.current);
+        visibilityTimer.current = setTimeout(() => {
+          if (getRealHidden() && !isSubmitted.current) {
+            reportSecurityEvent('TAB_SWITCH', { trigger: 'visibility_change' });
+          }
+        }, 150);
+      } else if (!getRealHidden() && visibilityTimer.current) {
+        clearTimeout(visibilityTimer.current);
+        visibilityTimer.current = null;
       }
     };
 
     const handleBlur = () => {
       if (!isSubmitted.current) {
-        if (tabSwitchTimer.current) clearTimeout(tabSwitchTimer.current);
-        tabSwitchTimer.current = setTimeout(() => {
-          reportSecurityEvent('TAB_SWITCH', { trigger: 'window_blur' });
-        }, 1000);
+        if (blurTimer.current) clearTimeout(blurTimer.current);
+        blurTimer.current = setTimeout(() => {
+          if (!getRealHasFocus() && !isSubmitted.current) {
+            reportSecurityEvent('TAB_SWITCH', { trigger: 'window_blur' });
+          }
+        }, 300);
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('blur', handleBlur);
+    const handleFocus = () => {
+      outOfFocusSeconds = 0;
+      if (blurTimer.current) {
+        clearTimeout(blurTimer.current);
+        blurTimer.current = null;
+      }
+    };
+
+    const removeVis = secureAddEventListener(document, 'visibilitychange', handleVisibilityChange);
+    const removeBlur = secureAddEventListener(window, 'blur', handleBlur);
+    const removeFocus = secureAddEventListener(window, 'focus', handleFocus);
+
+    // Polling fallback: catches prototype overrides, suppressed events, and docked DevTools
+    const integrityPoll = setInterval(() => {
+      if (isSubmitted.current || !attemptIdRef.current) return;
+      const now = Date.now();
+
+      const tamperReasons = detectTampering();
+      if (tamperReasons.length > 0 && now - lastTamperReport > 5000) {
+        lastTamperReport = now;
+        reportSecurityEvent('TAMPER_DETECTED', { reasons: tamperReasons });
+      }
+
+      if (isDevToolsOpen() && now - lastDevtoolsReport > 10000) {
+        lastDevtoolsReport = now;
+        reportSecurityEvent('DEVTOOLS_OPEN', {
+          outerW: window.outerWidth,
+          innerW: window.innerWidth,
+          outerH: window.outerHeight,
+          innerH: window.innerHeight,
+        });
+      }
+
+      if (getRealHidden() || !getRealHasFocus()) {
+        outOfFocusSeconds += 1;
+        if (outOfFocusSeconds === 2) {
+          reportSecurityEvent('TAB_SWITCH', { trigger: 'focus_poll' });
+        }
+      } else {
+        outOfFocusSeconds = 0;
+      }
+    }, 1000);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('blur', handleBlur);
+      removeVis();
+      removeBlur();
+      removeFocus();
+      clearInterval(integrityPoll);
+      if (visibilityTimer.current) clearTimeout(visibilityTimer.current);
+      if (blurTimer.current) clearTimeout(blurTimer.current);
     };
   }, [reportSecurityEvent]);
 
-  // Fullscreen monitoring
+  // Strict Fullscreen monitoring (blocking overlay, never auto-dismissed)
   useEffect(() => {
-    let dismissTimer: ReturnType<typeof setTimeout>;
-
     const handleFullscreenChange = () => {
-      if (document.fullscreenElement) {
+      if (getRealFullscreenElement()) {
+        if (fullscreenTimer.current) {
+          clearTimeout(fullscreenTimer.current);
+          fullscreenTimer.current = null;
+        }
         setFullscreenBlocked(false);
       } else if (!isSubmitted.current) {
-        if (tabSwitchTimer.current) clearTimeout(tabSwitchTimer.current);
-        tabSwitchTimer.current = setTimeout(() => {
-          reportSecurityEvent('FULLSCREEN_EXIT', { trigger: 'fullscreen_change' });
-          setFullscreenBlocked(true);
-
-          // Auto-hide the warning toast after 8 seconds
-          clearTimeout(dismissTimer);
-          dismissTimer = setTimeout(() => {
-            setFullscreenBlocked(false);
-          }, 8000);
-        }, 500);
+        if (fullscreenTimer.current) clearTimeout(fullscreenTimer.current);
+        fullscreenTimer.current = setTimeout(() => {
+          if (!getRealFullscreenElement() && !isSubmitted.current) {
+            setFullscreenBlocked(true);
+            reportSecurityEvent('FULLSCREEN_EXIT', { trigger: 'fullscreen_change' });
+          }
+        }, 250);
       }
     };
 
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    const removeFs = secureAddEventListener(document, 'fullscreenchange', handleFullscreenChange);
     return () => {
-      document.removeEventListener('fullscreenchange', handleFullscreenChange);
-      clearTimeout(dismissTimer);
+      removeFs();
+      if (fullscreenTimer.current) clearTimeout(fullscreenTimer.current);
     };
   }, [reportSecurityEvent]);
+
+  // Multiple-tab detection via BroadcastChannel + localStorage
+  useEffect(() => {
+    if (!attemptId) return;
+    const tabId = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const channelName = `debug_contest_tab_${attemptId}`;
+    const storageKey = `debug_contest_active_${attemptId}`;
+    let channel: BroadcastChannel | null = null;
+
+    localStorage.setItem(storageKey, tabId);
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(channelName);
+      channel.postMessage({ type: 'TAB_OPEN', tabId });
+      channel.onmessage = (ev) => {
+        if (ev.data?.tabId && ev.data.tabId !== tabId && !isSubmitted.current) {
+          if (ev.data.type === 'TAB_OPEN') {
+            channel?.postMessage({ type: 'TAB_ACK', tabId });
+          }
+          setSecurityBlocked('Multiple contest tabs detected. Close the other tab and reload this window.');
+          reportSecurityEvent('MULTIPLE_TABS', { trigger: 'broadcast_channel' });
+        }
+      };
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === storageKey && e.newValue && e.newValue !== tabId && !isSubmitted.current) {
+        setSecurityBlocked('Multiple contest tabs detected. Close the other tab and reload this window.');
+        reportSecurityEvent('MULTIPLE_TABS', { trigger: 'local_storage' });
+      }
+    };
+    const removeStorage = secureAddEventListener(window, 'storage', handleStorage as EventListener);
+
+    return () => {
+      removeStorage();
+      channel?.close();
+      if (localStorage.getItem(storageKey) === tabId) {
+        localStorage.removeItem(storageKey);
+      }
+    };
+  }, [attemptId, reportSecurityEvent]);
 
   // Comprehensive keyboard shortcut monitoring & blocking
   useEffect(() => {
@@ -496,8 +672,7 @@ export default function ContestPage() {
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    return secureAddEventListener(window, 'keydown', handleKeyDown as EventListener, true);
   }, [reportSecurityEvent, wipeClipboard]);
 
   // Block copy/cut/paste/contextmenu/drag events everywhere (including editor)
@@ -547,30 +722,22 @@ export default function ContestPage() {
       e.preventDefault();
     };
 
-    document.addEventListener('copy', handleCopyCut, true);
-    document.addEventListener('cut', handleCopyCut, true);
-    document.addEventListener('paste', handlePaste, true);
-    document.addEventListener('beforecopy', handleCopyCut as any, true);
-    document.addEventListener('beforecut', handleCopyCut as any, true);
-    document.addEventListener('beforepaste', handlePaste as any, true);
-    document.addEventListener('contextmenu', handleContextMenu, true);
-    document.addEventListener('dragstart', handleDragDrop, true);
-    document.addEventListener('dragover', handleDragDrop, true);
-    document.addEventListener('drop', handleDragDrop, true);
-    document.addEventListener('selectstart', handleSelectStart, true);
+    const cleanups = [
+      secureAddEventListener(document, 'copy', handleCopyCut as EventListener, true),
+      secureAddEventListener(document, 'cut', handleCopyCut as EventListener, true),
+      secureAddEventListener(document, 'paste', handlePaste as EventListener, true),
+      secureAddEventListener(document, 'beforecopy', handleCopyCut as EventListener, true),
+      secureAddEventListener(document, 'beforecut', handleCopyCut as EventListener, true),
+      secureAddEventListener(document, 'beforepaste', handlePaste as EventListener, true),
+      secureAddEventListener(document, 'contextmenu', handleContextMenu as EventListener, true),
+      secureAddEventListener(document, 'dragstart', handleDragDrop as EventListener, true),
+      secureAddEventListener(document, 'dragover', handleDragDrop as EventListener, true),
+      secureAddEventListener(document, 'drop', handleDragDrop as EventListener, true),
+      secureAddEventListener(document, 'selectstart', handleSelectStart as EventListener, true),
+    ];
 
     return () => {
-      document.removeEventListener('copy', handleCopyCut, true);
-      document.removeEventListener('cut', handleCopyCut, true);
-      document.removeEventListener('paste', handlePaste, true);
-      document.removeEventListener('beforecopy', handleCopyCut as any, true);
-      document.removeEventListener('beforecut', handleCopyCut as any, true);
-      document.removeEventListener('beforepaste', handlePaste as any, true);
-      document.removeEventListener('contextmenu', handleContextMenu, true);
-      document.removeEventListener('dragstart', handleDragDrop, true);
-      document.removeEventListener('dragover', handleDragDrop, true);
-      document.removeEventListener('drop', handleDragDrop, true);
-      document.removeEventListener('selectstart', handleSelectStart, true);
+      cleanups.forEach(fn => fn());
     };
   }, [reportSecurityEvent, wipeClipboard]);
 
@@ -1128,51 +1295,40 @@ export default function ContestPage() {
         </div>
       )}
 
-      {/* ---- FULLSCREEN BLOCKED WARNING ---- */}
-      {fullscreenBlocked && !document.fullscreenElement && (
-        <div className="alert alert-warning" style={{
-          position: 'fixed',
-          bottom: 'var(--space-4)',
-          right: 'var(--space-4)',
-          zIndex: 200,
-          maxWidth: '400px',
-          boxShadow: '0 8px 24px rgba(0,0,0,0.15)',
-          display: 'flex',
-          alignItems: 'center',
-          gap: 'var(--space-3)',
-          border: '1px solid #ffe083',
-          borderRadius: 'var(--radius)',
-        }}>
-          <div style={{ flex: 1, fontSize: 'var(--font-size-xs)', lineHeight: 1.4 }}>
-            ⚠️ <strong>Fullscreen exited.</strong> Please remain in fullscreen during the test.
+      {/* ---- SECURITY / MULTI-TAB BLOCKING OVERLAY ---- */}
+      {securityBlocked && !securityWarning && (
+        <div className="security-overlay" role="alertdialog" aria-modal="true">
+          <div className="security-modal">
+            <div className="security-modal__icon">🛡️</div>
+            <h2 className="security-modal__title">Contest Paused</h2>
+            <p className="security-modal__message">{securityBlocked}</p>
           </div>
-          <button
-            className="btn btn-secondary btn-sm"
-            onClick={() => {
-              if (document.documentElement.requestFullscreen) {
-                document.documentElement.requestFullscreen()
-                  .then(() => setFullscreenBlocked(false))
-                  .catch(() => {});
-              }
-            }}
-            style={{ whiteSpace: 'nowrap', padding: '4px 8px', fontSize: '11px' }}
-          >
-            Re-enter
-          </button>
-          <button
-            onClick={() => setFullscreenBlocked(false)}
-            style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              fontSize: '15px',
-              color: 'var(--color-text-muted)',
-              padding: '2px 6px',
-            }}
-            title="Dismiss warning"
-          >
-            ✕
-          </button>
+        </div>
+      )}
+
+      {/* ---- FULLSCREEN REQUIRED BLOCKING OVERLAY ---- */}
+      {fullscreenBlocked && !getRealFullscreenElement() && !securityWarning && !securityBlocked && !contestExpired && (
+        <div className="security-overlay" role="alertdialog" aria-modal="true">
+          <div className="security-modal security-modal--warning">
+            <div className="security-modal__icon">⛶</div>
+            <h2 className="security-modal__title">Fullscreen Required</h2>
+            <p className="security-modal__message">
+              Fullscreen mode is mandatory during the contest. Please return to fullscreen to continue.
+            </p>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                if (document.documentElement.requestFullscreen) {
+                  document.documentElement.requestFullscreen()
+                    .then(() => setFullscreenBlocked(false))
+                    .catch(() => {});
+                }
+              }}
+              id="reenter-fullscreen-btn"
+            >
+              Enter Fullscreen
+            </button>
+          </div>
         </div>
       )}
     </div>

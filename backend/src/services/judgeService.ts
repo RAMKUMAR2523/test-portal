@@ -43,6 +43,7 @@ export interface JudgeExecutionResult {
   stdout: string;
   stderr: string;
   statusDescription: string;
+  statusId?: number;
   token?: string;
 }
 
@@ -80,6 +81,45 @@ function decodeBase64(s: string | null | undefined): string {
   } catch {
     return s;
   }
+}
+
+/**
+ * Judge0 executes Python via the interpreter, so syntax/parse errors
+ * (missing brackets, bad indentation, invalid tokens) are reported as
+ * Runtime Error (NZEC, statusId 11) with SyntaxError/IndentationError/TabError
+ * in stderr rather than statusId 6 (Compilation Error).
+ */
+function isPythonSyntaxError(stderr: string): boolean {
+  if (!stderr) return false;
+  return /\b(SyntaxError|IndentationError|TabError)\s*:/.test(stderr);
+}
+
+function parseSubmissionResult(
+  result: SubmissionResult,
+  normalizedLang?: string
+): JudgeExecutionResult {
+  const compileOutput = decodeBase64(result.compile_output);
+  const stderr = decodeBase64(result.stderr);
+  const stdout = decodeBase64(result.stdout);
+
+  const statusId = result.status?.id;
+  const statusDescription = result.status?.description || 'Unknown';
+  const isJudgeCompileError = statusId === 6 || statusId === 14;
+  const isPythonParseError =
+    normalizedLang === 'PYTHON' && statusId !== 3 && isPythonSyntaxError(stderr);
+  const compilationError = isJudgeCompileError || isPythonParseError;
+  const passed = statusId === 3;
+
+  return {
+    passed,
+    compilationError,
+    compileOutput: compileOutput || (isPythonParseError ? stderr : ''),
+    stdout,
+    stderr: stderr || '',
+    statusDescription,
+    statusId,
+    token: result.token,
+  };
 }
 
 /**
@@ -129,24 +169,7 @@ export async function submitCode(
     );
 
     const result: SubmissionResult = response.data;
-    const compileOutput = decodeBase64(result.compile_output);
-    const stderr = decodeBase64(result.stderr);
-    const stdout = decodeBase64(result.stdout);
-
-    const statusId = result.status?.id;
-    const statusDescription = result.status?.description || 'Unknown';
-    const compilationError = statusId === 6;
-    const passed = statusId === 3;
-
-    return {
-      passed,
-      compilationError,
-      compileOutput: compileOutput || '',
-      stdout,
-      stderr: stderr || '',
-      statusDescription,
-      token: result.token,
-    };
+    return parseSubmissionResult(result, normalizedLang);
   } catch (err: any) {
     const errorMessage = err.response?.data?.message || err.message || 'Judge execution failed';
     console.error(`Judge service error (${JUDGE_URL}):`, errorMessage);
@@ -168,24 +191,7 @@ export async function checkStatus(token: string): Promise<JudgeExecutionResult> 
     );
 
     const result: SubmissionResult = response.data;
-    const compileOutput = decodeBase64(result.compile_output);
-    const stderr = decodeBase64(result.stderr);
-    const stdout = decodeBase64(result.stdout);
-
-    const statusId = result.status?.id;
-    const statusDescription = result.status?.description || 'Unknown';
-    const compilationError = statusId === 6;
-    const passed = statusId === 3;
-
-    return {
-      passed,
-      compilationError,
-      compileOutput: compileOutput || '',
-      stdout,
-      stderr: stderr || '',
-      statusDescription,
-      token: result.token,
-    };
+    return parseSubmissionResult(result);
   } catch (err: any) {
     throw new Error(`Failed to check judge submission status: ${err.message}`);
   }
@@ -200,6 +206,21 @@ export async function evaluateSubmission(
   testCases: TestCase[]
 ): Promise<EvaluationResult> {
   if (testCases.length === 0) {
+    // Still compile/syntax-check the code even when no test cases are configured
+    const checkOnly = await submitCode(language, sourceCode, '');
+    if (checkOnly.statusId === 13) {
+      throw new Error('Judge internal error');
+    }
+    if (checkOnly.compilationError) {
+      return {
+        compilationError: true,
+        compileOutput: checkOnly.compileOutput || '(Compilation errors found — check your code)',
+        totalTests: 0,
+        passedTests: 0,
+        status: 'COMPILE_ERROR',
+        safeMessage: 'Compiled with error',
+      };
+    }
     return {
       compilationError: false,
       compileOutput: '',
@@ -211,18 +232,15 @@ export async function evaluateSubmission(
   }
 
   // 1. Run the first test case first to verify compilation quickly
-  let firstResult: JudgeExecutionResult;
-  try {
-    firstResult = await submitCode(language, sourceCode, testCases[0].input_data, testCases[0].expected_output);
-  } catch (err: any) {
-    return {
-      compilationError: true,
-      compileOutput: 'External judge communication failed. Please try again.',
-      totalTests: testCases.length,
-      passedTests: 0,
-      status: 'COMPILE_ERROR',
-      safeMessage: 'Compiled with error',
-    };
+  const firstResult = await submitCode(
+    language,
+    sourceCode,
+    testCases[0].input_data,
+    testCases[0].expected_output
+  );
+
+  if (firstResult.statusId === 13) {
+    throw new Error('Judge internal error');
   }
 
   // If compilation failed on first test case, return immediately without wasting judge bandwidth
@@ -257,6 +275,17 @@ export async function evaluateSubmission(
     if (!result) {
       if (overallStatus === 'ACCEPTED') overallStatus = 'WRONG_ANSWER';
       continue;
+    }
+
+    if (result.compilationError) {
+      return {
+        compilationError: true,
+        compileOutput: result.compileOutput || '(Compilation errors found — check your code)',
+        totalTests: testCases.length,
+        passedTests: 0,
+        status: 'COMPILE_ERROR',
+        safeMessage: 'Compiled with error',
+      };
     }
 
     if (result.statusDescription === 'Time Limit Exceeded') {

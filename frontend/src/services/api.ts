@@ -48,8 +48,11 @@ export const contestApi = {
   setLanguage: (attempt_id: string, language: string) =>
     api.post('/contest/language', { attempt_id, language }),
 
-  heartbeat: (attempt_id: string) =>
-    api.post('/contest/heartbeat', { attempt_id }),
+  heartbeat: (
+    attempt_id: string,
+    telemetry?: { focus_ok?: boolean; fullscreen?: boolean; tamper_reasons?: string[] }
+  ) =>
+    api.post('/contest/heartbeat', { attempt_id, ...telemetry }),
 
   getAttempt: () => api.get('/contest/attempt'),
 

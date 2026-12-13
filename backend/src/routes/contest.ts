@@ -222,10 +222,13 @@ router.post('/language', requireContestant, async (req: AuthRequest, res: Respon
 // POST /api/contest/heartbeat
 router.post('/heartbeat', requireContestant, async (req: AuthRequest, res: Response) => {
   try {
-    const { attempt_id } = req.body;
+    const { attempt_id, tamper_reasons } = req.body;
 
     const { rows } = await query(
-      'SELECT * FROM attempts WHERE id = $1 AND contestant_id = $2',
+      `SELECT a.*, c.max_violations
+       FROM attempts a
+       JOIN contests c ON a.contest_id = c.id
+       WHERE a.id = $1 AND a.contestant_id = $2`,
       [attempt_id, req.contestantId]
     );
 
@@ -244,17 +247,64 @@ router.post('/heartbeat', requireContestant, async (req: AuthRequest, res: Respo
         server_time: new Date().toISOString(),
         expires_at: attempt.expires_at,
         status: 'AUTO_SUBMITTED',
+        auto_submit_reason: 'TIME_EXPIRED',
         expired: true,
         violation_count: attempt.violation_count,
       });
     }
 
+    let currentViolationCount = attempt.violation_count;
+    let currentStatus = attempt.status;
+    let autoSubmitReason = attempt.auto_submit_reason;
+
+    // Fallback tamper reporting via heartbeat in case /security-event was blocked
+    if (
+      currentStatus === 'IN_PROGRESS' &&
+      Array.isArray(tamper_reasons) &&
+      tamper_reasons.length > 0
+    ) {
+      const { rows: recentTamper } = await query(
+        `SELECT id FROM violations
+         WHERE attempt_id = $1 AND type = 'TAMPER_DETECTED'
+           AND timestamp > NOW() - INTERVAL '10 seconds'
+         LIMIT 1`,
+        [attempt.id]
+      );
+
+      if (recentTamper.length === 0) {
+        const metaJson = JSON.stringify({ reasons: tamper_reasons.slice(0, 10), source: 'heartbeat' });
+        await query(
+          `INSERT INTO contest_events (attempt_id, event_type, metadata) VALUES ($1, 'TAMPER_DETECTED', $2)`,
+          [attempt.id, metaJson]
+        );
+        await query(
+          `INSERT INTO violations (attempt_id, type, metadata) VALUES ($1, 'TAMPER_DETECTED', $2)`,
+          [attempt.id, metaJson]
+        );
+        const { rows: updated } = await query(
+          `UPDATE attempts
+           SET violation_count = violation_count + 1, updated_at = NOW()
+           WHERE id = $1 AND status = 'IN_PROGRESS'
+           RETURNING violation_count`,
+          [attempt.id]
+        );
+        currentViolationCount = updated[0]?.violation_count || currentViolationCount + 1;
+        const maxViolations = Number(attempt.max_violations) || 3;
+        if (currentViolationCount > maxViolations) {
+          await autoSubmitAttempt(attempt.id, 'VIOLATION_LIMIT');
+          currentStatus = 'AUTO_SUBMITTED';
+          autoSubmitReason = 'VIOLATION_LIMIT';
+        }
+      }
+    }
+
     return res.json({
       server_time: new Date().toISOString(),
       expires_at: attempt.expires_at,
-      status: attempt.status,
+      status: currentStatus,
+      auto_submit_reason: autoSubmitReason,
       expired: false,
-      violation_count: attempt.violation_count,
+      violation_count: currentViolationCount,
     });
   } catch (err) {
     console.error('POST /contest/heartbeat error:', err);
