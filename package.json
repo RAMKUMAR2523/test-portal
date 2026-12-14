@@ -18,12 +18,28 @@
     "seed": "npm run seed --workspace=backend"
   },
   "dependencies": {
-    "@vercel/node": "^3.0.18"
+    "@vercel/node": "^40.0.0",
+    "uuid": "14.0.3",
+    "vite": "8.4.2"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"
   },
   "optionalDependencies": {
     "@rollup/rollup-linux-x64-gnu": "4.63.2"
+  },
+  "overrides": {
+    "uuid": "$uuid",
+    "glob": "^14.0.6",
+    "dompurify": "^3.4.19",
+    "ajv": "^8.18.0",
+    "tar": "^8.0.2",
+    "@fastify/busboy": "^3.2.2",
+    "esbuild": "^0.25.12",
+    "@vercel/node": {
+      "path-to-regexp": "^6.3.0"
+    },
+    "undici": "^7.0.0",
+    "vite": "$vite"
   }
 }

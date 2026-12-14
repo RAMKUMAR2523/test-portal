@@ -905,10 +905,10 @@ export default function ContestPage() {
         safeMessage: result.compilationError ? 'Compiled with error' : 'Compiled without error',
       });
       setAnswerStatuses(prev => ({ ...prev, [q.id]: 'CHECKED' }));
-    } catch {
+    } catch (err: any) {
       setCheckResult({
         compilationError: true,
-        safeMessage: 'Compiled with error',
+        safeMessage: err?.response?.data?.error || 'Judge service unavailable — could not check code',
       });
     } finally {
       setChecking(false);

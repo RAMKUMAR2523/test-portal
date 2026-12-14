@@ -44,6 +44,9 @@ function spaFallbackPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), spaFallbackPlugin()],
+  resolve: {
+    dedupe: ['react', 'react-dom'],
+  },
   server: {
     port: 5173,
     proxy: {
