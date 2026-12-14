@@ -1,5 +1,5 @@
 {
-  "regions": ["bom1"],
+  "regions": ["sin1"],
   "services": {
     "frontend": {
       "root": "frontend",
